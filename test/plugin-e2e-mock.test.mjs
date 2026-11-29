@@ -491,6 +491,167 @@ describe("CCHostAuthPlugin — end-to-end local mock integration", () => {
     }
   })
 
+  it("recovers from single-node 429 on multi-account pool by rotating sticky session key and caching remap for next turn", async () => {
+    const pinnedExpiredKey = "sess-stuck-on-node-2"
+    const upstreamCalls = []
+
+    const customFetch = async (url, init = {}) => {
+      const u = new URL(typeof url === "string" ? url : url.href)
+      if (u.pathname === "/v1/usage") {
+        return new Response(JSON.stringify(mock.scenarios["claude-pool-weighted"].usage), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      const parsed = JSON.parse(init.body)
+      upstreamCalls.push({ path: u.pathname, userId: parsed.metadata?.user_id, model: parsed.model })
+      if (parsed.metadata?.user_id === pinnedExpiredKey) {
+        return new Response(
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: "rate_limit_error",
+              message: "[cchost] This account's usage limit is reached (five_hour)",
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "9000",
+            },
+          },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          id: "msg_recovered",
+          type: "message",
+          role: "assistant",
+          model: parsed.model,
+          content: [{ type: "text", text: "ok from healthy node" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+
+    const hooks = await CCHostAuthPlugin({}, { now: () => FIXED_NOW, fetchImpl: customFetch })
+    const auth = {
+      type: "api",
+      key: mock.scenarios["claude-pool-weighted"].apiKey,
+      metadata: { baseUrl: mock.baseUrl, label: "group" },
+    }
+    const loaded = await hooks.auth.loader(async () => auth)
+
+    // Turn 1: hits 429 on pinned exhausted node -> plugin detects pool headroom -> rotates user_id -> 200 OK
+    const res1 = await loaded.fetch(`${loaded.baseURL}/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-magpie-session": pinnedExpiredKey,
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-6",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "turn 1" }],
+      }),
+    })
+    assert.equal(res1.status, 200)
+    assert.equal(upstreamCalls.length, 2)
+    assert.equal(upstreamCalls[0].userId, pinnedExpiredKey)
+    assert.notEqual(upstreamCalls[1].userId, pinnedExpiredKey)
+    assert.ok(upstreamCalls[1].userId.startsWith(`${pinnedExpiredKey}#rr1-`))
+
+    const rememberedUserId = upstreamCalls[1].userId
+
+    // Turn 2: immediately reuses the remapped sticky key without hitting 429 again
+    const res2 = await loaded.fetch(`${loaded.baseURL}/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-magpie-session": pinnedExpiredKey,
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-6",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "turn 2" }],
+      }),
+    })
+    assert.equal(res2.status, 200)
+    assert.equal(upstreamCalls.length, 3)
+    assert.equal(upstreamCalls[2].userId, rememberedUserId)
+  })
+
+  it("downgrades persistent single-node 429 to 503 without Retry-After when pool still has headroom, but passes through 429 when pool is truly exhausted", async () => {
+    const makeAlways429Fetch = (scenarioName) => {
+      let postCount = 0
+      const fn = async (url) => {
+        const u = new URL(typeof url === "string" ? url : url.href)
+        if (u.pathname === "/v1/usage") {
+          return new Response(JSON.stringify(mock.scenarios[scenarioName].usage), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })
+        }
+        postCount++
+        return new Response(
+          JSON.stringify({
+            type: "error",
+            error: { type: "rate_limit_error", message: "[cchost] account five_hour limit reached" },
+          }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "7200",
+              "anthropic-ratelimit-unified-5h-reset": "1795959000",
+            },
+          },
+        )
+      }
+      fn.getPostCount = () => postCount
+      return fn
+    }
+
+    // 1. Multi-node pool with headroom -> retries twice then downgrades to 503 with Retry-After stripped
+    const partialFetch = makeAlways429Fetch("claude-pool-weighted")
+    const hooksPartial = await CCHostAuthPlugin({}, { now: () => FIXED_NOW, fetchImpl: partialFetch })
+    const loadedPartial = await hooksPartial.auth.loader(async () => ({
+      type: "api",
+      key: mock.scenarios["claude-pool-weighted"].apiKey,
+      metadata: { baseUrl: mock.baseUrl, label: "group" },
+    }))
+    const resPartial = await loadedPartial.fetch(`${loadedPartial.baseURL}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-magpie-session": "s-1" },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(partialFetch.getPostCount(), 3) // 1 initial + 2 retries
+    assert.equal(resPartial.status, 503)
+    assert.equal(resPartial.headers.get("retry-after"), null)
+    assert.equal(resPartial.headers.get("anthropic-ratelimit-unified-5h-reset"), null)
+    assert.equal(resPartial.headers.get("x-magpie-sign-in"), "kept")
+    assert.equal(resPartial.headers.get("x-cchost-partial-quota"), "true")
+
+    // 2. Truly exhausted multi-node pool (cross-window deadlock) -> NO retry, passes through 429 + Retry-After
+    const fullFetch = makeAlways429Fetch("cross-window-deadlock")
+    const hooksFull = await CCHostAuthPlugin({}, { now: () => FIXED_NOW, fetchImpl: fullFetch })
+    const loadedFull = await hooksFull.auth.loader(async () => ({
+      type: "api",
+      key: mock.scenarios["cross-window-deadlock"].apiKey,
+      metadata: { baseUrl: mock.baseUrl, label: "deadlocked" },
+    }))
+    const resFull = await loadedFull.fetch(`${loadedFull.baseURL}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-magpie-session": "s-2" },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(fullFetch.getPostCount(), 1) // no wasted retries
+    assert.equal(resFull.status, 429)
+    assert.equal(resFull.headers.get("retry-after"), "7200")
+    assert.equal(resFull.headers.get("x-magpie-sign-in"), "kept")
+  })
+
   it("verifies zero external network requests were made (100% local loopback mock)", () => {
     assert.ok(mock.baseUrl.startsWith("http://127.0.0.1:"))
     assert.ok(mock.requests.length > 0)

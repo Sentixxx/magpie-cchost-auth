@@ -1,7 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { parseCchostUsage } from "../lib/usage-parser.mjs"
-import { aggregateCchostUsage } from "../lib/quota-aggregator.mjs"
+import { aggregateCchostUsage, hasPoolHeadroomForModel } from "../lib/quota-aggregator.mjs"
 import {
   hostNormalizeUsage,
   goQuotaOfPlugin,
@@ -645,5 +645,80 @@ describe("aggregateCchostUsage — edge cases & Smart routing integration", () =
     )
 
     assert.deepEqual(order, ["ep-soon", "ep-later", "ep-exhausted"])
+  })
+})
+
+describe("hasPoolHeadroomForModel", () => {
+  it("detects remaining per-model headroom when only a subset of nodes are exhausted", () => {
+    const parsed = parseCchostUsage(
+      {
+        nodes: [
+          {
+            id: "n1",
+            accountType: "claude",
+            status: "ready",
+            windows: {
+              five_hour: { utilization: 56, resetsAt: inHours(3) },
+              seven_day: { utilization: 55, resetsAt: inDays(1) },
+              seven_day_fable: { utilization: 100, resetsAt: inDays(1) },
+            },
+          },
+          {
+            id: "n2",
+            accountType: "claude",
+            status: "quota_exhausted",
+            windows: {
+              five_hour: { utilization: 100, resetsAt: inHours(2) },
+              seven_day: { utilization: 21, resetsAt: inDays(3) },
+              seven_day_fable: { utilization: 41, resetsAt: inDays(3) },
+            },
+          },
+          {
+            id: "n3",
+            accountType: "claude",
+            status: "ready",
+            windows: {
+              seven_day: { utilization: 14, resetsAt: inDays(6) },
+              seven_day_fable: { utilization: 26, resetsAt: inDays(6) },
+            },
+          },
+        ],
+      },
+      { now: NOW },
+    )
+
+    const haiku = hasPoolHeadroomForModel(parsed, "claude-haiku-5-5", { now: NOW })
+    assert.deepEqual(haiku, { multiNode: true, hasHeadroom: true, usableCount: 2, eligibleCount: 3 })
+
+    const fable = hasPoolHeadroomForModel(parsed, "claude-fable-5-2", { now: NOW })
+    assert.deepEqual(fable, { multiNode: true, hasHeadroom: true, usableCount: 1, eligibleCount: 3 })
+
+    // If n3 also exhausts Fable, Fable has no headroom while Haiku still has 2 usable nodes
+    parsed.nodes[2].windows.find((w) => w.model === "fable").used = 100
+    const fableFull = hasPoolHeadroomForModel(parsed, "claude-fable-5-2", { now: NOW })
+    assert.deepEqual(fableFull, { multiNode: true, hasHeadroom: false, usableCount: 0, eligibleCount: 3 })
+    assert.equal(hasPoolHeadroomForModel(parsed, "claude-haiku-5-5", { now: NOW }).hasHeadroom, true)
+  })
+
+  it("reports multiNode: false for single-node endpoints", () => {
+    const parsed = parseCchostUsage(
+      {
+        nodes: [
+          {
+            id: "solo",
+            accountType: "claude",
+            status: "ready",
+            windows: {
+              five_hour: { utilization: 20, resetsAt: inHours(3) },
+              seven_day: { utilization: 10, resetsAt: inDays(5) },
+            },
+          },
+        ],
+      },
+      { now: NOW },
+    )
+    const state = hasPoolHeadroomForModel(parsed, "claude-sonnet-4-6", { now: NOW })
+    assert.equal(state.multiNode, false)
+    assert.equal(state.hasHeadroom, true)
   })
 })

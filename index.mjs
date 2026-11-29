@@ -10,6 +10,7 @@ import { parseCchostUsage } from "./lib/usage-parser.mjs"
 import {
   aggregateCchostUsage,
   buildSingleNodeUsage,
+  hasPoolHeadroomForModel,
 } from "./lib/quota-aggregator.mjs"
 import { buildModelsMap } from "./lib/models.mjs"
 import { parseImportedEndpoints } from "./lib/import-parser.mjs"
@@ -657,6 +658,7 @@ export const _internal = {
   parseCchostUsage,
   aggregateCchostUsage,
   buildSingleNodeUsage,
+  hasPoolHeadroomForModel,
   buildModelsMap,
   parseImportedEndpoints,
   fetchCchostUsage,
