@@ -652,6 +652,91 @@ describe("CCHostAuthPlugin — end-to-end local mock integration", () => {
     assert.equal(resFull.headers.get("x-magpie-sign-in"), "kept")
   })
 
+  it("supports delegate_to_upstream mode for multi-account endpoints (aside-only quota, no sticky injection, verbatim retry)", async () => {
+    const switches = { show_node_breakdown: true, force_global_windows: false, delegate_to_upstream: true }
+    const sentBodies = []
+    let msgAttempts = 0
+
+    const customFetch = async (url, init = {}) => {
+      const u = new URL(typeof url === "string" ? url : url.href)
+      const apiKey = new Headers(init.headers).get("x-api-key") ?? ""
+      if (u.pathname === "/v1/usage") {
+        const sc =
+          apiKey === mock.scenarios["single-claude"].apiKey
+            ? mock.scenarios["single-claude"]
+            : mock.scenarios["claude-pool-weighted"]
+        return new Response(JSON.stringify(sc.usage), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      msgAttempts++
+      sentBodies.push(JSON.parse(init.body))
+      if (msgAttempts === 1) {
+        return new Response(
+          JSON.stringify({ type: "error", error: { message: "[cchost] single node 5h full" } }),
+          { status: 429, headers: { "content-type": "application/json", "retry-after": "3600" } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ id: "msg_upstream_ok", type: "message", content: [{ type: "text", text: "ok" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+
+    const hooks = await CCHostAuthPlugin(
+      {
+        magpie: {
+          option: (_p, k) => Boolean(switches[k]),
+          options: () => ({ ...switches }),
+        },
+      },
+      { now: () => FIXED_NOW, fetchImpl: customFetch },
+    )
+
+    // 1. Multi-account endpoint: all quota windows become display-only (`aside: true`)
+    const poolAuth = {
+      type: "api",
+      key: mock.scenarios["claude-pool-weighted"].apiKey,
+      metadata: { baseUrl: mock.baseUrl, label: "group" },
+    }
+    const poolUsage = await hooks.auth.usage(async () => poolAuth, { models: {} })
+    const poolHost = hostNormalizeUsage(poolUsage)
+    const poolAllowance = goAllowanceOf(goQuotaOfPlugin(poolHost), FIXED_NOW)
+    assert.ok(poolHost.windows.length > 0)
+    assert.ok(poolHost.windows.every((w) => w.aside === true))
+    assert.equal(poolAllowance.known, false)
+
+    // 2. Single-account endpoint: unaffected, still exposes routing windows
+    const singleAuth = {
+      type: "api",
+      key: mock.scenarios["single-claude"].apiKey,
+      metadata: { baseUrl: mock.baseUrl, label: "solo" },
+    }
+    const singleUsage = await hooks.auth.usage(async () => singleAuth, { models: {} })
+    const singleAllowance = goAllowanceOf(goQuotaOfPlugin(hostNormalizeUsage(singleUsage)), FIXED_NOW)
+    assert.equal(singleAllowance.known, true)
+
+    // 3. Loader fetch: does NOT inject metadata.user_id, retries verbatim on single-node 429
+    const loaded = await hooks.auth.loader(async () => poolAuth)
+    const res = await loaded.fetch(`${loaded.baseURL}/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-magpie-session": "sess-should-not-be-injected",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-6",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(sentBodies.length, 2)
+    assert.equal(sentBodies[0].metadata, undefined)
+    assert.equal(sentBodies[1].metadata, undefined)
+  })
+
   it("verifies zero external network requests were made (100% local loopback mock)", () => {
     assert.ok(mock.baseUrl.startsWith("http://127.0.0.1:"))
     assert.ok(mock.requests.length > 0)

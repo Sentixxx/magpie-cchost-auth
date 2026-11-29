@@ -177,6 +177,21 @@ export const CCHostAuthPlugin = async (input, pluginOptions = {}) => {
           },
           default: false,
         },
+        {
+          key: "delegate_to_upstream",
+          label: "Delegate multi-account routing to upstream",
+          labels: {
+            zh: "聚合端点全部交给上游处理",
+            "zh-TW": "聚合端點全部交由上游處理",
+          },
+          description:
+            "On (multi-account endpoints only): keep quota bars display-only (aside), do not inject sticky session IDs, and let CC Host handle all routing, load balancing, and failover without Magpie local quota throttling.",
+          descriptions: {
+            zh: "开启（仅对多账号聚合端点生效）：额度进度条仅作展示不参与 Magpie 本地限流或拦截，不再注入粘性 session ID，所有选号、负载均衡与容灾全部交给上游 CC Host 处理。",
+            "zh-TW": "開啟（僅對多帳號聚合端點生效）：額度進度條僅供展示不參與 Magpie 本地限流或攔截，不再注入黏性 session ID，所有選號、負載均衡與容災全部交由上游 CC Host 處理。",
+          },
+          default: false,
+        },
       ],
 
       /**
@@ -550,7 +565,7 @@ export const CCHostAuthPlugin = async (input, pluginOptions = {}) => {
         return {
           baseURL: `${cfg.baseUrl}/v1`,
           apiKey: cfg.apiKey,
-          fetch: createCchostFetch(getAuth, pluginOptions, fetchImpl),
+          fetch: createCchostFetch(getAuth, pluginOptions, fetchImpl, () => readOptionSwitches(input)),
         }
       },
 
@@ -602,6 +617,7 @@ export const CCHostAuthPlugin = async (input, pluginOptions = {}) => {
             crossWindowCoupling: cfg.crossWindowCoupling,
             showNodeBreakdown: cfg.showNodeBreakdown,
             forceGlobalWindows: cfg.forceGlobalWindows,
+            delegateToUpstream: cfg.delegateToUpstream,
             includePaygNote: cfg.includePaygNote,
             catalogModels,
             label: cfg.label,
